@@ -916,3 +916,39 @@ svg.circuit-map {
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+@media (max-width: 768px) {
+  .app-header {
+    height: auto;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+    padding: var(--space-sm);
+    position: static;
+  }
+  .app-nav {
+    order: 3;
+    width: 100%;
+    overflow-x: auto;
+  }
+  .nav-tab {
+    flex: none;
+  }
+  .brand-subtitle {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .scenario-select-wrap,
+  .scenario-select {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .panel {
+    min-width: 0;
+    overflow-x: auto;
+  }
+  .panel-header {
+    flex-wrap: wrap;
+  }
+}

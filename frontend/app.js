@@ -676,6 +676,10 @@ function connectWebSocket() {
           if (msg.lap_distance_m) {
             updateTrackCarProgress((msg.lap_distance_m % 5891) / 5891);
           }
+        } else if (msg.type === "REPLAY_ERROR") {
+          if (isReplaying) document.getElementById("toggle-replay-btn")?.click();
+          const badge = document.getElementById("provenance-badge");
+          if (badge) badge.innerText = `REPLAY UNAVAILABLE: ${msg.message}`;
         }
       } catch (e) {
         // ignore parse error

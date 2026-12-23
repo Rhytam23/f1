@@ -61,7 +61,7 @@ def load_fastf1_session_telemetry(
     session = fastf1.get_session(season, circuit, session_type)
     session.load(telemetry=True, laps=True, weather=True)
 
-    driver_laps = session.laps.pick_driver(driver)
+    driver_laps = session.laps.pick_drivers(driver)
     if driver_laps.empty:
         return []
 

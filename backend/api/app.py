@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from dataclasses import asdict
 from typing import Any, Optional
 
@@ -16,9 +18,16 @@ from evaluation.backtesting.engine import BacktestEngine
 from evaluation.latency.benchmark import LatencyBenchmark
 from radio.transcription.service import RadioTranscriptionService
 from simulator.scenarios.suite import NAMED_SCENARIOS, ScenarioRunner, create_scenario
+from backend.adapters.fastf1_adapter import FastF1Adapter
+from backend.normalization.base import NormalizationResult
+from backend.state.estimator import RaceStateEstimator
+from backend.strategy.engine import StrategyConfig, decide
+from backend.tyre.estimator import TyreDegradationEstimator
 from backend.websocket.manager import ConnectionManager
 
 from backend.api.config import settings
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(
     title="RacePulse — Real-Time Telemetry & Strategy Engine",
@@ -297,6 +306,73 @@ def get_latency_report(num_cars: int = 2, laps: int = 5):
     return asdict(report)
 
 
+REPLAY_CIRCUITS = {"silverstone": ("Silverstone", 52), "suzuka": ("Suzuka", 53)}  # name, race laps
+
+
+async def run_historical_replay(websocket: WebSocket, circuit: str, driver: str) -> None:
+    """Stream a cached race through the same estimators the live pipeline uses."""
+    try:
+        circuit_name, total_laps = REPLAY_CIRCUITS[str(circuit).lower()]
+    except KeyError:
+        await websocket.send_json({"type": "REPLAY_ERROR", "message": f"No replay data for {circuit}."})
+        return
+
+    try:
+        adapter = FastF1Adapter(circuit=circuit_name, driver=driver, tick_delay_s=0.05)
+        await adapter.connect()
+
+        states = RaceStateEstimator()
+        tyres = TyreDegradationEstimator()
+        config = StrategyConfig(race_total_laps=total_laps)
+        sent = 0
+
+        async for frame in adapter.stream():
+            state = states.update(NormalizationResult(raw_frame=frame, normalized_frame=frame, issues=[], changes=[]))
+            if state is None:
+                continue
+            tyres.update(state)
+            decision = decide(state, tyres, config=config)
+            state.current_strategy = decision
+
+            await websocket.send_json({
+                "type": "RACE_STATE_UPDATE",
+                "car_id": driver,
+                "circuit": circuit_name,
+                "data_classification": "HISTORICAL_REPLAY",
+                "current_lap": state.current_lap,
+                "position": state.position,
+                "speed_kph": frame.speed_kph,
+                "throttle_pct": frame.throttle_pct,
+                "brake_pct": frame.brake_pct,
+                "gear": frame.gear,
+                "rpm": frame.rpm,
+                "pos_x": getattr(frame, "pos_x", None),
+                "pos_y": getattr(frame, "pos_y", None),
+                "lap_distance_m": getattr(frame, "lap_distance_m", None),
+                "tyre_compound": frame.tyre_compound.value if frame.tyre_compound else None,
+                "tyre_age_laps": frame.tyre_age_laps,
+                "estimated_degradation_s": state.estimated_degradation_s,
+                "degradation_rate_s_per_lap": state.degradation_rate_s_per_lap,
+                "degradation_acceleration_s_per_lap2": state.degradation_acceleration_s_per_lap2,
+                "tyre_cliff_probability": state.tyre_cliff_probability,
+                "remaining_tyre_life_laps": state.remaining_tyre_life_laps,
+                "strategy_decision": decision.decision.value,
+                "strategy_confidence": decision.confidence,
+                "reasons": decision.reasons,
+                "risks": decision.risks,
+                "invalidation_conditions": decision.invalidation_conditions,
+            })
+            sent += 1
+
+        if sent == 0:
+            await websocket.send_json({"type": "REPLAY_ERROR", "message": f"No telemetry for {driver} at {circuit_name}."})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("historical replay failed")
+        await websocket.send_json({"type": "REPLAY_ERROR", "message": "Replay data could not be loaded."})
+
+
 @app.websocket("/ws/race")
 async def race_websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
@@ -310,7 +386,6 @@ async def race_websocket_endpoint(websocket: WebSocket):
                 continue
 
             try:
-                import json
                 payload = json.loads(data)
                 action = payload.get("action")
                 if action == "start_replay":
@@ -320,89 +395,16 @@ async def race_websocket_endpoint(websocket: WebSocket):
                     circuit = payload.get("circuit", "silverstone")
                     driver = payload.get("driver", "VER")
 
-                    async def _run_replay(circ: str, drv: str):
-                        from backend.adapters.fastf1_adapter import FastF1Adapter
-                        from backend.state.race_state import RaceState
-                        from backend.tyre.estimator import TyreDegradationEstimator
-                        from backend.strategy.engine import decide
-                        from backend.state.baseline import LapRecord
-
-                        circuit_name = "Silverstone" if circ.lower() == "silverstone" else "Suzuka"
-                        adapter = FastF1Adapter(circuit=circuit_name, driver=drv, tick_delay_s=0.05)
-                        await adapter.connect()
-
-                        tyre_est = TyreDegradationEstimator()
-                        state = RaceState(car_id=drv)
-
-                        current_lap_num = -1
-                        lap_start_fuel = 110.0
-
-                        async for frame in adapter.stream():
-                            state.current_lap = frame.lap
-                            state.position = frame.position
-                            state.current_speed_kph = frame.speed_kph
-                            state.tyre_compound = frame.tyre_compound
-                            state.tyre_age_laps = frame.tyre_age_laps
-                            state.fuel_load_kg = frame.fuel_load_kg
-                            state.track_state = frame.track_state
-                            state.weather = frame.weather
-
-                            if frame.lap != current_lap_num:
-                                if current_lap_num > 0:
-                                    rec = LapRecord(
-                                        lap=current_lap_num,
-                                        lap_time_s=88.5,
-                                        tyre_compound=state.tyre_compound,
-                                        tyre_age_laps=state.tyre_age_laps,
-                                        fuel_load_kg_start=lap_start_fuel,
-                                        avg_confidence=1.0,
-                                    )
-                                    state.completed_laps.append(rec)
-                                current_lap_num = frame.lap
-                                lap_start_fuel = frame.fuel_load_kg or 100.0
-
-                            tyre_est.update(state)
-                            decision = decide(state, tyre_est)
-                            state.current_strategy = decision
-
-                            msg = {
-                                "type": "RACE_STATE_UPDATE",
-                                "car_id": drv,
-                                "circuit": circuit_name,
-                                "data_classification": "HISTORICAL_REPLAY",
-                                "current_lap": state.current_lap,
-                                "position": state.position,
-                                "speed_kph": frame.speed_kph,
-                                "throttle_pct": frame.throttle_pct,
-                                "brake_pct": frame.brake_pct,
-                                "gear": frame.gear,
-                                "rpm": frame.rpm,
-                                "pos_x": frame.pos_x,
-                                "pos_y": frame.pos_y,
-                                "lap_distance_m": frame.lap_distance_m,
-                                "tyre_compound": frame.tyre_compound.value if frame.tyre_compound else None,
-                                "tyre_age_laps": frame.tyre_age_laps,
-                                "estimated_degradation_s": state.estimated_degradation_s,
-                                "degradation_rate_s_per_lap": state.degradation_rate_s_per_lap,
-                                "degradation_acceleration_s_per_lap2": state.degradation_acceleration_s_per_lap2,
-                                "tyre_cliff_probability": state.tyre_cliff_probability,
-                                "remaining_tyre_life_laps": state.remaining_tyre_life_laps,
-                                "strategy_decision": decision.decision.value,
-                                "strategy_confidence": decision.confidence,
-                                "reasons": decision.reasons,
-                                "risks": decision.risks,
-                                "invalidation_conditions": decision.invalidation_conditions,
-                            }
-                            await websocket.send_json(msg)
-
-                    replay_task = asyncio.create_task(_run_replay(circuit, driver))
+                    replay_task = asyncio.create_task(run_historical_replay(websocket, circuit, driver))
                 elif action == "stop_replay":
                     if replay_task and not replay_task.done():
                         replay_task.cancel()
                     await websocket.send_json({"type": "REPLAY_STOPPED"})
-            except Exception:
-                pass
+            except (ValueError, AttributeError):
+                await websocket.send_json({"type": "ERROR", "message": "Message is not a valid JSON command."})
     except WebSocketDisconnect:
+        pass
+    finally:
         if replay_task and not replay_task.done():
             replay_task.cancel()
         manager.disconnect(websocket)
